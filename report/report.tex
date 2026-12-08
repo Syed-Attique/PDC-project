@@ -1,0 +1,421 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{accent}{HTML}{2a78d6}
+\definecolor{accent2}{HTML}{eb6834}
+\definecolor{ink2}{HTML}{52514e}
+\lstset{basicstyle=\ttfamily\small, columns=fullflexible, keepspaces=true, frame=single,
+        rulecolor=\color{ink2!40}, xleftmargin=4pt, xrightmargin=4pt}
+\captionsetup{font=small, labelfont=bf}
+
+\input{tables/numbers.tex}
+\newcommand{\code}[1]{\texttt{#1}}
+\setlength{\emergencystretch}{2em}
+
+\title{\textbf{Distributed Parallel Fuzzing with MPI}\\[4pt]
+\large Scaling the Throughput of Coverage-Guided Software Testing}
+\author{Ayaan Raza \and Attique Ur Rehman \and Abdul Rehman Nasir Tobaria\\[4pt]
+\small Parallel \& Distributed Computing --- Course Project Report}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Coverage-guided fuzzing finds memory-safety bugs by executing a program on millions of mutated
+inputs, which makes it compute-bound and a natural candidate for parallelisation. We built a
+distributed fuzzer in which every MPI rank runs an independent LibAFL fuzzing engine and the
+ranks periodically exchange newly discovered inputs with \code{MPI\_Allgatherv}, merge coverage
+with \code{MPI\_Allreduce}, and agree on termination from reduced values. Against a purpose-built
+parser with four planted bugs of increasing depth, a fixed budget of \Budget{}M executions
+completes \SpeedupFour$\times$ faster on 4 processes and \SpeedupEight$\times$ faster on 8
+(4 physical cores plus hyperthreads) than on one. With \NBC{} ranks, corpus synchronisation
+reaches \BEdgesSync{} covered edges on average versus \BEdgesNoSync{} without it, and only the
+synchronised configuration found the deepest bug, despite spending \BSyncFracSync\% of worker
+time on coordination. A sync-interval sweep shows that on this workload the coordination cost
+dominates: synchronising every $10^5$ executions instead of every $10^3$ raises throughput by
+roughly half and yields the highest coverage.
+\end{abstract}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Introduction}
+
+Fuzzing is an automated, defensive testing technique: a developer feeds their own program huge
+numbers of malformed inputs to find crashes before an attacker does. Industrial efforts such as
+Google's OSS-Fuzz run it continuously on thousands of projects. \emph{Coverage-guided} fuzzers
+such as AFL~\cite{zalewski2013afl} and LibAFL~\cite{fioraldi2022libafl} keep an input only if it
+reaches code no previous input reached, so the search climbs progressively deeper into the
+program. Because useful campaigns need hundreds of millions of executions, fuzzing is dominated
+by raw compute and parallelises naturally: workers are long-lived, asynchronous, and only need to
+talk when one of them discovers something new.
+
+This report describes a distributed fuzzer built on LibAFL and MPI~\cite{mpi40}, and a
+performance study answering three questions:
+\begin{enumerate}
+  \item \textbf{Throughput (A):} how does the time to complete a fixed execution budget scale with
+        the number of MPI processes $N$? (speedup, efficiency)
+  \item \textbf{Coordination (B):} does sharing discovered inputs between ranks find more code and
+        bugs than running $N$ independent fuzzers?
+  \item \textbf{Trade-off (C):} how does the synchronisation interval trade communication cost
+        against duplicated search effort?
+\end{enumerate}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Background}
+
+\paragraph{Coverage guidance.} The target is compiled with SanitizerCoverage
+(\texttt{\nolinkurl{-fsanitize-coverage=trace-pc-guard}}), which inserts a callback on every control-flow edge.
+The fuzzer's callback records the edge in a \emph{coverage map}. After each execution the fuzzer
+checks the map: an input that sets a never-before-seen entry is \emph{interesting} and is kept in
+the corpus for further mutation. Nothing tells the fuzzer the correct input; the map only signals
+``this input did something new''. For a check written as nested one-byte comparisons, each
+correct byte opens a new edge, so a 7-byte magic value is found in 7 steps of roughly $1/256$
+each instead of one $1/256^7$ guess.
+
+\paragraph{AddressSanitizer.} ASan~\cite{serebryany2012asan} instruments memory accesses so that
+out-of-bounds reads and writes and use-after-free abort immediately instead of silently
+corrupting memory, turning latent memory bugs into observable crashes.
+
+\paragraph{LibAFL.} LibAFL~\cite{fioraldi2022libafl} is a Rust library of fuzzer components
+(observers, feedbacks, mutators, schedulers, executors) that are composed into a fuzzer. Its
+built-in multi-core mode uses its own message-passing layer (LLMP); in this project MPI replaces
+that layer, so the coordination protocol is ours and measurable.
+
+\paragraph{Related work.} AFL's parallel mode synchronises instances through shared queue
+directories. PAFL~\cite{liang2018pafl} synchronises guiding information and divides the search
+between instances; AFL-EDGE~\cite{wang2021afledge} distributes mutually exclusive tasks to avoid
+duplicated work; UltraFuzz~\cite{zhou2020ultrafuzz} centralises seed scheduling across machines
+and reports synchronisation overheads around 1\%. Closest to us, Caliandro et
+al.~\cite{caliandro2025mpifuzz} replace AFL++'s file-based synchronisation with MPI and report
+substantial gains over tar- and NFS-based sharing.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Design}
+
+\subsection{Target: the FZIMG parser}
+
+Instead of libpng we wrote a small parser for a toy chunked image format so that the ground truth
+is known exactly (Table~\ref{tab:bugs}). A file is the magic \code{FZIMG}, a version byte, and
+chunks \code{type[4] | len(u16) | body | checksum(v2 only)}. Four memory bugs are planted at
+increasing depth.
+
+\begin{table}[h]
+\centering\small
+\caption{Planted bugs. Bug 3 needs a matching checksum byte (no intermediate coverage signal);
+Bug 4 needs 7 exact bytes, each its own branch.}
+\label{tab:bugs}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{clll}
+\toprule
+Bug & Function & Trigger & ASan report \\
+\midrule
+1 & \code{handle\_text}   & text key $\geq$ 16 bytes overflows \code{char key[16]} & stack-buffer-overflow \\
+2 & \code{handle\_data\_v1} & pixel index $\geq$ palette size & heap-buffer-overflow (read) \\
+3 & \code{handle\_data\_v2} & RLE run past the image, valid checksum & heap-buffer-overflow (write) \\
+4 & \code{handle\_end}    & key \code{dbg} + value \code{DE AD BE EF} frees pixels & heap-use-after-free \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Architecture}
+
+Each MPI rank is a complete LibAFL fuzzer (Figure~\ref{fig:arch}): an in-memory corpus, a
+\code{MaxMapFeedback} on the edge map (``new edge $\Rightarrow$ keep''), a crash objective,
+havoc mutations, and a queue scheduler. Ranks never share memory. Every \emph{sync interval}
+local executions all ranks enter an \emph{epoch boundary}:
+
+\begin{enumerate}
+  \item \textbf{Share:} each rank packs the corpus entries it discovered since the last epoch
+        (at most 64) into one length-prefixed buffer; \code{MPI\_Allgather} exchanges the
+        sizes and \code{MPI\_Allgatherv} the bytes, so every rank receives every other rank's
+        discoveries (broadcast-and-merge).
+  \item \textbf{Merge:} each received input is executed locally and kept only if it is new for
+        \emph{this} rank. Imported entries are marked so they are never re-broadcast.
+  \item \textbf{Reduce:} \code{MPI\_Allreduce} with bitwise OR merges coverage bitmaps into global
+        coverage; SUM totals executions; MAX gives the elapsed time. Crash-input hashes are
+        all-gathered for exact-duplicate removal.
+  \item \textbf{Decide:} stop when the \emph{reduced} execution total reaches the budget or the
+        reduced time reaches the limit. Because every rank sees identical values, all leave the
+        loop in the same epoch and no collective is left unmatched (no deadlock).
+\end{enumerate}
+
+With \code{--no-sync} only steps 1--2 are skipped; reductions still run, so the two modes differ
+only by input sharing.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[scale=0.92, transform shape,
+  font=\small, >={Stealth[length=2mm]},
+  rank/.style={draw=accent, rounded corners=3pt, line width=0.8pt, minimum width=2.6cm, minimum height=1.55cm, align=center, fill=accent!6},
+  child/.style={draw=ink2, rounded corners=2pt, minimum width=1.9cm, minimum height=0.55cm, font=\footnotesize, fill=white},
+  coll/.style={draw=accent2, rounded corners=3pt, line width=0.8pt, minimum width=12.6cm, minimum height=0.8cm, align=center, fill=accent2!8}]
+  \foreach \i/\x in {0/0,1/3.4,2/6.8,3/10.2} {
+    \node[rank] (r\i) at (\x,0) {\textbf{Rank \i}\\LibAFL fuzzer\\corpus + edge map};
+    \node[child, below=0.45cm of r\i] (c\i) {target child};
+    \draw[<->, ink2] (r\i) -- node[right, font=\scriptsize, ink2] {pipe + shm} (c\i);
+  }
+  \node[coll] (mpi) at (5.1,1.75) {epoch boundary: \code{Allgather}+\code{Allgatherv} (inputs) $\cdot$ \code{Allreduce} OR (coverage), SUM (execs), MAX (time)};
+  \foreach \i in {0,1,2,3} \draw[<->, accent2, line width=0.7pt] (r\i.north) -- (r\i.north |- mpi.south);
+\end{tikzpicture}
+\caption{Each rank is an independent LibAFL fuzzer running the target in a persistent child
+process. Ranks only interact at epoch boundaries through MPI collectives.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{A persistent executor}
+
+LibAFL's \code{InProcessForkExecutor} forks a fresh child for every input so that a crash cannot
+kill the fuzzer, which matters doubly here: a dead rank aborts the whole MPI job. Under ASan,
+however, \code{fork()} is expensive because ASan reserves terabytes of shadow address space. A
+microbenchmark on our machine forked a trivial C harness at 5{,}157 executions/s without ASan and
+431/s with it, and the fork-per-execution fuzzer reached only $\approx$190 executions/s.
+
+We therefore wrote a \emph{persistent} executor (in the spirit of AFL's persistent mode). One
+long-lived child is forked and loops: the parent writes the input into a shared-memory buffer and
+sends a ``go'' byte over a pipe; the child runs the harness, whose coverage lands in the shared
+edge map, and answers ``done''. If the pipe closes, the child died on that input
+(\code{ExitKind::Crash}); if no answer arrives within 1\,s the child is killed
+(\code{ExitKind::Timeout}). A new child is forked only after a crash. LibAFL resets and reads the
+observers in the parent around each run, so the executor only delivers inputs and reports the
+outcome. This raised single-process throughput to $\approx$\RateOne\,k executions/s, two orders
+of magnitude faster, while keeping crash isolation.
+
+\subsection{Implementation pitfalls}
+
+Several integration problems were not obvious and are worth recording:
+\begin{itemize}
+  \item \textbf{Silent coverage loss.} Without LibAFL's \code{pointer\_maps} feature, the
+        SanitizerCoverage callback writes to a private static array and ignores the pointer we
+        redirect to shared memory; every input then looks uninteresting.
+  \item \textbf{Dropped ASan options.} \code{\_\_asan\_default\_options} is looked up by the ASan
+        runtime and never referenced, so the linker discarded it until linked with
+        \code{+whole-archive}. Without \code{abort\_on\_error=1}, ASan exits with status 1, which a
+        fork executor reports as a normal run, so bugs would be silently missed.
+  \item \textbf{Quarantine bloat.} ASan's default 256\,MB use-after-free quarantine filled with
+        the fuzzer's own frees (RSS $\approx$577\,MB) and made each fork $\approx$20\,ms; a 1\,MB
+        quarantine still catches Bug 4 within one execution.
+  \item \textbf{MPI vs.\ ASan.} OpenMPI's memory patcher rewrites \code{malloc}/\code{free} and
+        crashed inside \code{MPI\_Init} under ASan; it is disabled (\code{OMPI\_MCA\_memory=\^{}patcher}),
+        as it only serves RDMA networks.
+  \item \textbf{Zero-length collectives.} OpenMPI rejected \code{MPI\_Allgatherv} when every rank
+        contributed zero bytes. The call is skipped when all counts are zero, a decision every
+        rank makes identically.
+\end{itemize}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Methodology}
+
+\paragraph{Platform.} One laptop: Intel Core i5-8250U, 4 physical cores / 8 hardware threads,
+Linux, OpenMPI 5.0.11, Rust 1.98, clang 23, LibAFL 0.16.1, rsmpi 0.8.2. $N=8$ runs use
+\code{mpirun --use-hwthread-cpus}. The CPU throttles thermally under sustained load, so every run
+starts after a cool-down (package temperature below 60\,$^\circ$C, logged per run) and runs are
+ordered trial-major so drift is spread across configurations.
+
+\paragraph{Baseline.} The sequential baseline is the same binary with $N=1$: no peers, so the
+exchange is empty and the collectives are trivial.
+
+\paragraph{Experiments.} Each configuration was run \Trials{} times. Trial $t$ uses RNG seed
+$t{+}1$ (rank $r$ adds $r\cdot\mathrm{0x9E3779B9}$), and sync-on/sync-off runs share seeds so
+they are paired.
+\begin{itemize}
+  \item \textbf{A (speedup):} $N\in\{1,2,4,8\}$, fixed budget of \Budget{}M executions (about 3
+        minutes at $N=1$), sync on, interval 5{,}000 executions per rank.
+  \item \textbf{B (coordination):} $N=\NBC$, \TimeB\,s per run, sync on vs.\ off.
+  \item \textbf{C (interval sweep):} $N=\NBC$, \TimeC\,s per run, interval $\in\{10^3,10^4,10^5\}$.
+\end{itemize}
+Calibration with a cooled CPU (60\,s runs) measured $N=8$ faster than $N=4$, so experiments B and
+C use $N=8$. Crashes are triaged by replaying each saved input under a symbolised ASan build and
+mapping the report type and the first \code{handle\_*} frame to Bugs 1--4; the earliest crash of a
+bug across all ranks is its time-to-bug.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Results}
+
+\subsection{A: speedup and efficiency}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.72\linewidth]{figures/a_speedup.pdf}\\[6pt]
+\includegraphics[width=0.72\linewidth]{figures/a_efficiency.pdf}
+\caption{Speedup and efficiency for a fixed \Budget{}M-execution budget (mean $\pm$ std over
+\Trials{} trials). The shaded region uses hyperthreads.}
+\label{fig:speedup}
+\end{figure}
+
+\begin{table}[t]
+\centering\small
+\caption{Experiment A: time to complete \Budget{}M executions (mean $\pm$ std).}
+\label{tab:a}
+\input{tables/a_speedup.tex}
+\end{table}
+
+Figure~\ref{fig:speedup} and Table~\ref{tab:a} show the results. Completing the budget takes
+\TimeOne\,s on one process and \TimeEight\,s on eight: speedups of \SpeedupTwo$\times$,
+\SpeedupFour$\times$ and \SpeedupEight$\times$ at $N=2,4,8$, i.e.\ \EffTwo\%, \EffFour\% and
+\EffEight\% efficiency. Scaling is near-linear at $N=2$ and degrades from $N=4$ onwards. Two
+hardware effects contribute besides synchronisation. First, the baseline is flattered by Turbo
+Boost: with one busy core the i5-8250U clocks considerably higher than with four, so per-rank
+throughput falls as ranks are added (\RateOne\,k executions/s at $N=1$ but
+\RateFour\,k/s in total at $N=4$). Second, beyond 4 ranks two ranks share each physical core.
+Hyperthreading still helps (\SpeedupFour$\times$ $\rightarrow$ \SpeedupEight$\times$) because
+the fuzzing loop stalls often on memory and system calls, leaving execution units idle for the
+sibling thread. The large spread at $N=1$ (Table~\ref{tab:a}) reflects thermal variation between
+trials despite the cool-down.
+
+Figure~\ref{fig:timesplit} explains most of the remaining loss: the share of worker time spent
+in the sync phase (exchanging inputs, re-executing imported ones, and waiting for the slowest
+rank at the collective) grows with $N$, from \SyncFracTwo\% at $N=2$ to \SyncFracEight\% at
+$N=8$. This is Amdahl's law in action: the coordination step does not shrink as ranks are added,
+while every rank must wait for the slowest one at each epoch boundary.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.66\linewidth]{figures/a_time_split.pdf}
+\caption{Share of each worker's time spent fuzzing versus synchronising (experiment A).}
+\label{fig:timesplit}
+\end{figure}
+
+\subsection{B: does coordination help?}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.72\linewidth]{figures/b_coverage.pdf}\\[6pt]
+\includegraphics[width=0.72\linewidth]{figures/b_time_to_bug.pdf}
+\caption{Experiment B ($N=\NBC$, \TimeB\,s). Top: global edge coverage over time. Bottom: time to
+the first crash of each bug; open markers at the limit mean ``not found''.}
+\label{fig:sync}
+\end{figure}
+
+\begin{table}[t]
+\centering\small
+\caption{Experiment B: sync on vs.\ off (mean $\pm$ std; bug columns count trials that found it).}
+\label{tab:b}
+\input{tables/b_sync.tex}
+\end{table}
+
+With synchronisation the \NBC{} ranks reach \BEdgesSync{} of 55 edges on average, against
+\BEdgesNoSync{} for the same ranks fuzzing independently (Figure~\ref{fig:sync},
+Table~\ref{tab:b}), even though sync costs throughput (\BRateSync\,k vs.\ \BRateNoSync\,k
+executions/s). The coverage curves show why: when one rank climbs a step of Bug~4's byte ladder,
+that input is imported by every other rank at the next epoch, so the whole group continues from
+the new step. Without sharing, each rank must climb every step on its own. Bug 4 was found in
+\BFoundFourSync/\BTrialsSync{} synchronised trials (after \BMedianFourSync\,s) and in
+\BFoundFourNoSync/\BTrialsNoSync{} unsynchronised ones; the synchronised curve lies above the
+unsynchronised one for the whole run. Shallow bugs (1--3) are found within about a second in
+either mode: there, parallelism alone suffices. With three trials and overlapping min--max bands
+the coverage difference is suggestive rather than statistically established (see
+Section~\ref{sec:limits}).
+
+\subsection{C: the sync-interval trade-off}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/c_sweep.pdf}
+\caption{Experiment C ($N=\NBC$, \TimeC\,s): throughput, sync-time share and final coverage
+against the sync interval (log scale, mean $\pm$ std).}
+\label{fig:sweep}
+\end{figure}
+
+\begin{table}[t]
+\centering\small
+\caption{Experiment C: sync interval sweep (mean $\pm$ std).}
+\label{tab:c}
+\input{tables/c_sweep.tex}
+\end{table}
+
+Synchronising every 1{,}000 executions spends \CSyncFracLow\% of worker time on coordination and
+lowers throughput to \CRateLow\,k executions/s; at 10{,}000 the share falls to \CSyncFracMid\%
+(\CRateMid\,k/s) and at 100{,}000 to \CSyncFracHigh\% (\CRateHigh\,k/s)
+(Figure~\ref{fig:sweep}, Table~\ref{tab:c}). Final coverage is \CEdgesLow{}, \CEdgesMid{} and
+\CEdgesHigh{} edges respectively: the \emph{least} frequent synchronisation did best, with the
+smallest spread.
+
+This is the coordination-cost versus redundant-work trade-off from the proposal, resolved by
+time scales. At 100{,}000 executions per rank an epoch lasts roughly 7--8\,s, so a discovery
+reaches the other ranks within seconds. Each step of Bug~4's ladder, however, takes minutes to
+find, so delaying its propagation by a few seconds costs almost nothing, while synchronising 100
+times more often costs about a third of the cluster's throughput. The best interval is therefore
+set by the ratio between how often useful discoveries happen and what one epoch costs; for
+cheap executions like ours, it is long. A corollary: experiment B used an interval of 5{,}000
+(\BSyncFracSync\% sync time), so it likely \emph{understates} the benefit of synchronisation.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Discussion}
+
+\paragraph{Throughput vs.\ search progress.} Raw executions per second is the textbook parallel
+metric, but in fuzzing it is not the goal: in experiment B the synchronised configuration executes
+fewer inputs yet covers more code. MPI coordination converts duplicated work into shared progress,
+which is why message passing is central to the design rather than an overhead to minimise blindly.
+
+\paragraph{Why scaling is sub-linear.} Three effects combine: (i) the sync phase, including
+waiting at the collective for the slowest rank (load imbalance, since \code{fuzz\_one} rounds
+vary in length), which reaches \SyncFracEight\% of worker time at $N=8$; (ii) re-executing
+imported inputs, which is real but duplicated work; and (iii) the hardware: Turbo Boost favours
+the single-process baseline, hyperthreads share execution units beyond 4 ranks, and the laptop
+throttles under sustained all-core load. Experiment C suggests (i) can be cut substantially with
+a longer interval.
+
+\paragraph{Comparison with prior work.} UltraFuzz reports synchronisation overheads around
+1\%~\cite{zhou2020ultrafuzz}; ours are an order of magnitude larger because our executions are
+extremely cheap ($\approx$30\,$\mu$s), so a fixed per-epoch cost is large relative to fuzzing
+time. On real targets with slower executions, the same protocol's relative overhead would shrink.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Limitations and future work}\label{sec:limits}
+
+\begin{itemize}
+  \item \textbf{Trials.} \Trials{} trials per configuration is at the low end of the 3--20 used in
+        practice~\cite{schloegel2024sok}; Klees et al.~\cite{klees2018evaluating} recommend more
+        trials and statistical tests (e.g.\ Mann--Whitney U), which three samples cannot support.
+  \item \textbf{Single node.} All runs used one machine; MPI makes the code multi-node unchanged
+        (a hostfile), but network latency was not measured.
+  \item \textbf{Toy target.} FZIMG has 55 edges; real parsers have thousands, slower executions,
+        and different sharing dynamics.
+  \item \textbf{Engine features.} CmpLog and dictionaries were deliberately disabled, since they
+        would crack Bug 4 almost instantly and hide the effect of synchronisation.
+  \item \textbf{Frequency scaling.} Turbo Boost and thermal throttling make per-core speed depend
+        on $N$; a desktop or server with fixed clocks would isolate the parallel effects better.
+  \item \textbf{Future work.} Overlapping communication with fuzzing via non-blocking collectives
+        (\code{MPI\_Iallgatherv}), an adaptive sync interval, rerunning experiment B at the best
+        interval from C, and a head-to-head comparison with LibAFL's own LLMP layer.
+\end{itemize}
+
+\section{Conclusion}
+
+We built a working distributed fuzzer on LibAFL and MPI. A fixed workload completes
+\SpeedupEight$\times$ faster on 8 processes than on one, with efficiency limited by
+synchronisation cost and the 4-core, frequency-scaling hardware. Corpus synchronisation lets the
+cluster cover more code than the same number of independent fuzzers, and only the synchronised
+cluster found the deepest bug. The sync-interval sweep makes the core trade-off concrete: for
+cheap executions, coordination cost outweighs propagation delay, so infrequent synchronisation
+gives both higher throughput and higher coverage.
+
+\bibliographystyle{plainnat}
+\bibliography{refs}
+
+\appendix
+\section{Reproducing the results}
+\begin{lstlisting}
+make verify                         # target + seeds + PoCs
+cd mpifuzz && cargo build --release && cd ..
+python3 scripts/calibrate.py        # results/calibration.json
+python3 scripts/run_experiments.py  # A, B, C (~1.5 h)
+python3 scripts/collect.py          # results/all_runs.csv
+.venv/bin/python scripts/plot.py    # figures + tables
+cd report && pdflatex report && bibtex report
+pdflatex report && pdflatex report
+\end{lstlisting}
+
+\end{document}

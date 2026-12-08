@@ -1,0 +1,13 @@
+build/
+mpifuzz/target/
+results/*
+!results/all_runs.csv
+!results/calibration.json
+!results/run_log.txt
+.venv/
+report/*.aux
+report/*.bbl
+report/*.blg
+report/*.log
+report/*.out
+report/*.toc
